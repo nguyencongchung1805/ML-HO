@@ -1,0 +1,14 @@
+{
+  "best_xgb_params": {
+    "n_estimators": 600,
+    "max_depth": 8,
+    "learning_rate": 0.03982307277839548,
+    "subsample": 0.8852393078420546,
+    "colsample_bytree": 0.5627335262945224,
+    "min_child_weight": 1.930867642646274,
+    "reg_alpha": 0.18068279419191477,
+    "reg_lambda": 1.3628056256403807,
+    "gamma": 0.04963612809148442
+  },
+  "ensemble_xgb_weight": 0.75
+}

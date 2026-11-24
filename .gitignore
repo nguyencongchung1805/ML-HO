@@ -1,0 +1,14 @@
+# Python cache & artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.ipynb_checkpoints/
+.pytest_cache/
+
+# OS & Office temp files
+.DS_Store
+Thumbs.db
+~$*.xlsx
+~$*.docx
+*.tmp
+*.log
