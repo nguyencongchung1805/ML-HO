@@ -1,22 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-GIAI ĐOẠN 6: THỬ NGHIỆM ỨNG DỤNG SÀNG LỌC ĐỘNG HỌC CHO TẬP CHẤT Ô NHIỄM HỮU CƠ MỚI NỔI (CECs CASE STUDY)
+GIAI ĐOẠN 6 (v2.0 - ZERO-LEAKAGE EXTERNAL VALIDATION):
+SÀNG LỌC ĐỘNG HỌC & THỜI GIAN BÁN HỦY AOPs CHO 35 CHẤT Ô NHIỄM HỮU CƠ MỚI NỔI (CECs)
 Đề tài: Ứng dụng học máy trong dự đoán động học phản ứng phân hủy các chất độc hại hữu cơ với gốc hydroxyl
 
-Chức năng:
-1. Sàng lọc in-silico 35 chất ô nhiễm hữu cơ mới nổi (Contaminants of Emerging Concern - CECs)
-   gồm: Dược phẩm & Kháng sinh tồn dư, Thuốc bảo vệ thực vật, Chất gây rối loạn nội tiết (EDCs),
-   Phẩm nhuộm công nghiệp và Hợp chất hữu cơ clo hóa khó phân hủy.
-2. Dự đoán đầy đủ các thông số:
-   - Hằng số tốc độ phản ứng bậc hai log k_OH và k_OH (M^-1 s^-1) bằng Hybrid Ensemble (XGBoost + DNN).
-   - Năng lượng tự do hoạt hóa Gibbs ΔG‡ (kcal/mol).
-   - Thời gian bán hủy (Half-life t_1/2) trong bể phản ứng AOPs ([HO•]_ss = 10^-12 M) và nước mặt tự nhiên ([HO•]_ss = 10^-16 M).
-   - Kiểm tra Miền áp dụng (Applicability Domain: Leverage h_i & Top-5 Tanimoto Similarity).
-   - Xác định cơ chế phản ứng chủ đạo (Dominant Reaction Mechanism).
-3. Xuất bảng báo cáo `results/tables/cec_screening_predictions.xlsx` và biểu đồ `results/figures/fig9_cec_screening_halflife.png`.
+Nâng cấp v2.0 (Loại bỏ triệt để rò rỉ dữ liệu):
+- Trước khi dự đoán 35 chất CECs, hệ thống tự động đối chiếu Canonical_SMILES và LOẠI BỎ 100%
+  mọi chất trùng lặp với danh mục 35 CECs ra khỏi tập huấn luyện (assert overlap == 0).
+- Huấn luyện lại mô hình Hybrid Ensemble (XGBoost + DNN tối ưu Optuna) trên tập dữ liệu
+  không chứa bất kỳ chất CEC nào, biến 35 chất CECs thành Tập Kiểm Định Độc Lập Hoàn Toàn
+  (100% Unseen External Validation Set).
+- Tính đầy đủ External R², RMSE, MAE, ΔG‡, thời gian bán hủy AOPs (t_1/2), và Miền áp dụng (Leverage & Tanimoto).
 """
+import json
 import os
-import pickle
 import sys
 import warnings
 
@@ -35,15 +32,18 @@ import matplotlib.pyplot as plt
 from rdkit import Chem
 from rdkit.Chem import Descriptors
 from sklearn.decomposition import PCA
+from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import StandardScaler
 
 import xgboost as xgb
 import torch
 
 from stage2_eda_and_features import compute_2d_descriptors, compute_count_morgan_and_maccs, compute_morgan_fps
-from stage3_model_training_optuna import KineticDNN, SelectiveScaler, predict_dnn_model
+from stage3_model_training_optuna import XGB_DEVICE, predict_dnn_model, train_dnn_model
 from stage4_applicability_domain import compute_leverage, compute_top_k_tanimoto
 
+RANDOM_SEED = 42
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RESULTS_DIR = os.path.join(BASE_DIR, "results")
 FIG_DIR = os.path.join(RESULTS_DIR, "figures")
@@ -52,10 +52,8 @@ FEAT_CACHE_DIR = os.path.join(RESULTS_DIR, "features_cache")
 MODEL_DIR = os.path.join(RESULTS_DIR, "models")
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-
 # Danh mục 35 chất ô nhiễm hữu cơ mới nổi (CECs) thực tế trong xử lý nước và môi trường
 CEC_BENCHMARK_LIST = [
-    # 1. Dược phẩm & Kháng sinh tồn dư (Pharmaceuticals & Antibiotics)
     ("Paracetamol (Acetaminophen)", "CC(=O)Nc1ccc(O)cc1", "Pharmaceutical / Analgesic", 9.85, "Radical addition to activated phenolic ring"),
     ("Ibuprofen", "CC(C)Cc1ccc(C(C)C(=O)O)cc1", "Pharmaceutical / NSAID", 9.82, "Aromatic addition & isobutyl H-abstraction"),
     ("Naproxen", "COc1ccc2cc(C(C)C(=O)O)ccc2c1", "Pharmaceutical / NSAID", 9.96, "Electrophilic addition to methoxynaphthalene ring"),
@@ -72,7 +70,6 @@ CEC_BENCHMARK_LIST = [
     ("Propranolol", "CC(C)NCC(O)COc1cccc2ccccc12", "Pharmaceutical / Beta-blocker", 10.00, "Diffusion-controlled addition to naphthyloxy ring"),
     ("Metformin", "CN(C)C(=N)NC(=N)N", "Pharmaceutical / Antidiabetic", 7.90, "Slow H-abstraction from N-methyl groups"),
     ("Salicylic Acid", "O=C(O)c1ccccc1O", "Pharmaceutical / Metabolite", 10.08, "Ortho/para OH-directed aromatic radical addition"),
-    # 2. Thuốc bảo vệ thực vật & Diệt cỏ (Pesticides & Herbicides)
     ("Atrazine", "CCNc1nc(Cl)nc(NC(C)C)n1", "Herbicide / s-Triazine", 9.40, "Lateral alkyl C-H abstraction (triazine ring resistant)"),
     ("Simazine", "CCNc1nc(Cl)nc(NCC)n1", "Herbicide / s-Triazine", 9.45, "N-ethyl alpha-C-H hydrogen abstraction"),
     ("Diuron", "CN(C)C(=O)Nc1ccc(Cl)c(Cl)c1", "Herbicide / Phenylurea", 9.67, "Aromatic ring addition & N-methyl H-abstraction"),
@@ -81,14 +78,12 @@ CEC_BENCHMARK_LIST = [
     ("2,4-Dichlorophenoxyacetic acid (2,4-D)", "O=C(O)COc1ccc(Cl)cc1Cl", "Herbicide / Chlorophenoxy", 9.50, "Aromatic addition & phenoxy -CH2- H-abstraction"),
     ("Bentazone", "CC(C)N1C(=O)c2ccccc2NS1(=O)=O", "Herbicide / Benzothiadiazinone", 9.46, "Aromatic ring addition & isopropyl H-abstraction"),
     ("Clofibric Acid", "CC(C)(Oc1ccc(Cl)cc1)C(=O)O", "Herbicide Metabolite / Lipid reg.", 9.68, "Addition to p-chlorophenoxy aromatic ring"),
-    # 3. Chất gây rối loạn nội tiết (EDCs), Chất bảo quản & Phẩm nhuộm công nghiệp
     ("Bisphenol A (BPA)", "CC(C)(c1ccc(O)cc1)c2ccc(O)cc2", "Endocrine Disruptor (EDC)", 10.01, "Fast ortho-addition to dual electron-rich phenolic rings"),
     ("Methylparaben", "COC(=O)c1ccc(O)cc1", "EDC / Preservative", 9.83, "Phenolic ring ortho-addition moderated by ester group"),
     ("Propylparaben", "CCCOC(=O)c1ccc(O)cc1", "EDC / Preservative", 9.93, "Phenolic ring addition & propyl chain H-abstraction"),
     ("Triclosan", "Oc1cc(Cl)ccc1Oc2ccc(Cl)cc2Cl", "EDC / Antimicrobial", 9.74, "Addition to phenolic ring despite chlorine substituents"),
     ("Rhodamine B", "CCN(CC)c1ccc2c(c3ccccc3C(=O)O)c4ccc(=[N+](CC)CC)cc-4oc2c1", "Industrial Dye / Xanthene", 9.95, "Fast addition to conjugated xanthene chromophore & N-deethylation"),
     ("1,4-Dioxane", "C1COCCO1", "Industrial Solvent / Persistent CEC", 9.35, "Hydrogen abstraction from cyclic ether alpha-C-H bonds"),
-    # 4. Hợp chất hữu cơ dễ bay hơi & Halogen hóa khó phân hủy (Halogenated VOCs)
     ("Trichloroethylene (TCE)", "ClC=C(Cl)Cl", "Halogenated VOC", 9.61, "Electrophilic radical addition to chlorinated C=C double bond"),
     ("Tetrachloroethylene (PCE)", "ClC(Cl)=C(Cl)Cl", "Halogenated VOC", 9.35, "Retarded radical addition due to 4 electron-withdrawing Cl atoms"),
     ("Chloroform", "ClC(Cl)Cl", "Halogenated Disinfection Byproduct", 7.18, "Slow C-H hydrogen abstraction (high barrier)"),
@@ -98,42 +93,19 @@ CEC_BENCHMARK_LIST = [
 
 
 def main():
-    print("=" * 80)
-    print("GIAI ĐOẠN 6: SÀNG LỌC ĐỘNG HỌC CHO 35 CHẤT Ô NHIỄM HỮU CƠ MỚI NỔI (CECs)")
-    print("=" * 80)
+    print("=" * 85)
+    print("GIAI ĐOẠN 6 (v2.0): SÀNG LỌC ĐỘNG HỌC ĐỘC LẬP (ZERO-LEAKAGE EXTERNAL VALIDATION - 35 CECs)")
+    print("=" * 85)
 
     comp_npz = np.load(os.path.join(FEAT_CACHE_DIR, "compound_level_features.npz"), allow_pickle=True)
-    pred_npz = np.load(os.path.join(MODEL_DIR, "split_and_predictions.npz"), allow_pickle=True)
+    df_comp = pd.read_pickle(os.path.join(FEAT_CACHE_DIR, "df_comp_enriched.pkl"))
 
-    idx_tr = pred_npz["idx_tr"]
-    best_w = float(pred_npz["best_w"])
-
-    # Tải mô hình XGBoost và DNN (cho cả log k_OH và Delta G‡)
-    xgb_logk = xgb.XGBRegressor()
-    xgb_logk.load_model(os.path.join(MODEL_DIR, "xgb_logk_compound.json"))
-
-    xgb_dG = xgb.XGBRegressor()
-    xgb_dG.load_model(os.path.join(MODEL_DIR, "xgb_dG_compound.json"))
-
-    ckpt = torch.load(os.path.join(MODEL_DIR, "dnn_logk_compound.pt"), map_location=DEVICE, weights_only=False)
-    with open(os.path.join(MODEL_DIR, "scaler_dnn_compound.pkl"), "rb") as f:
-        sc_dnn = pickle.load(f)
-
-    dnn_logk = KineticDNN(
-        in_dim=ckpt["in_dim"], hidden_dims=ckpt["hidden_dims"], dropout=ckpt["dropout"]
-    ).to(DEVICE)
-    dnn_logk.load_state_dict(ckpt["model_state"])
-    dnn_logk.eval()
-
-    # Chuẩn bị không gian Applicability Domain từ tập Train
-    desc_tr = comp_npz["desc_2d"][idx_tr]
-    fp2048_tr = comp_npz["r2_b2048"][idx_tr]
-
-    sc_desc_ad = StandardScaler().fit(desc_tr)
-    pca_fp_ad = PCA(n_components=10, random_state=42).fit(fp2048_tr)
-    sc_pca_ad = StandardScaler().fit(pca_fp_ad.transform(fp2048_tr))
-    X_ad_tr = np.hstack([sc_desc_ad.transform(desc_tr), sc_pca_ad.transform(pca_fp_ad.transform(fp2048_tr))])
-    h_star = 3.0 * (X_ad_tr.shape[1] + 1) / X_ad_tr.shape[0]
+    with open(os.path.join(TAB_DIR, "optuna_best_params.json"), "r", encoding="utf-8") as f:
+        opt_cfg = json.load(f)
+    best_xgb_params = opt_cfg["best_xgb_params"]
+    best_dnn_cfg = dict(opt_cfg["best_dnn_config"])
+    best_dnn_cfg["hidden_dims"] = tuple(best_dnn_cfg["hidden_dims"])
+    best_w = float(opt_cfg["ensemble_xgb_weight"])
 
     # Chuẩn hóa SMILES của 35 chất CECs
     cec_names, cec_smiles, cec_cats, cec_exp, cec_mechs = [], [], [], [], []
@@ -146,6 +118,78 @@ def main():
         cec_exp.append(exp_val)
         cec_mechs.append(mech)
 
+    cec_smiles_set = set(cec_smiles)
+
+    # ── LOẠI BỎ 100% MỌI CHẤT TRÙNG VỚI 35 CECs RA KHỎI TẬP HUẤN LUYỆN ──────
+    mask_ext_train = ~df_comp["Canonical_SMILES"].isin(cec_smiles_set).values
+    n_excluded = int((~mask_ext_train).sum())
+    idx_clean_pool = np.where(mask_ext_train)[0]
+
+    # Khẳng định tuyệt đối không rò rỉ dữ liệu (0% overlap)
+    assert len(set(df_comp.iloc[idx_clean_pool]["Canonical_SMILES"]).intersection(cec_smiles_set)) == 0
+    print(
+        f"[1] Đã loại bỏ {n_excluded} chất trùng với danh mục CECs ra khỏi tập huấn luyện. "
+        f"Huấn luyện mô hình External Validation trên {len(idx_clean_pool):,} hợp chất độc lập (0/35 CECs in Train)."
+    )
+
+    BIN_DIM = 4050 + 1024 + 167
+    X_all = np.hstack(
+        [
+            comp_npz["r1_b4050"],
+            comp_npz["fp_cnt_1024"],
+            comp_npz["maccs_167"],
+            comp_npz["desc_2d"],
+            comp_npz["env_pH_Temp"],
+        ]
+    ).astype(np.float32)
+    y_all_logk = comp_npz["y_log_kOH"]
+    y_all_dG = comp_npz["y_delta_G"]
+
+    tr_ext, vl_ext = train_test_split(idx_clean_pool, test_size=0.10, random_state=RANDOM_SEED)
+
+    # Huấn luyện mô hình Zero-Leakage XGBoost & DNN cho log k_OH và ΔG‡
+    xgb_ext_logk = xgb.XGBRegressor(
+        **best_xgb_params,
+        early_stopping_rounds=45,
+        tree_method="hist",
+        device=XGB_DEVICE,
+        random_state=RANDOM_SEED,
+        n_jobs=-1,
+        verbosity=0,
+    )
+    xgb_ext_logk.fit(X_all[tr_ext], y_all_logk[tr_ext], eval_set=[(X_all[vl_ext], y_all_logk[vl_ext])], verbose=False)
+
+    dnn_ext_logk, sc_ext_logk, _, _ = train_dnn_model(
+        X_all[tr_ext],
+        y_all_logk[tr_ext],
+        X_all[vl_ext],
+        y_all_logk[vl_ext],
+        bin_dim=BIN_DIM,
+        max_epochs=180,
+        patience=28,
+        **best_dnn_cfg,
+    )
+
+    xgb_ext_dG = xgb.XGBRegressor(
+        **best_xgb_params,
+        early_stopping_rounds=45,
+        tree_method="hist",
+        device=XGB_DEVICE,
+        random_state=RANDOM_SEED,
+        n_jobs=-1,
+        verbosity=0,
+    )
+    xgb_ext_dG.fit(X_all[tr_ext], y_all_dG[tr_ext], eval_set=[(X_all[vl_ext], y_all_dG[vl_ext])], verbose=False)
+
+    # Không gian Applicability Domain tính trên tập huấn luyện sạch (không chứa CECs)
+    desc_tr = comp_npz["desc_2d"][idx_clean_pool]
+    fp2048_tr = comp_npz["r2_b2048"][idx_clean_pool]
+    sc_desc_ad = StandardScaler().fit(desc_tr)
+    pca_fp_ad = PCA(n_components=10, random_state=42).fit(fp2048_tr)
+    sc_pca_ad = StandardScaler().fit(pca_fp_ad.transform(fp2048_tr))
+    X_ad_tr = np.hstack([sc_desc_ad.transform(desc_tr), sc_pca_ad.transform(pca_fp_ad.transform(fp2048_tr))])
+    h_star = 3.0 * (X_ad_tr.shape[1] + 1) / X_ad_tr.shape[0]
+
     # Trích xuất đặc trưng cho 35 chất CECs
     fp_r1_4050 = compute_morgan_fps(cec_smiles, radius=1, n_bits=4050)
     fp_r2_2048 = compute_morgan_fps(cec_smiles, radius=2, n_bits=2048)
@@ -154,30 +198,30 @@ def main():
     env_cec = np.tile(np.array([[7.0, 25.0]], dtype=np.float32), (len(cec_smiles), 1))
     X_cec = np.hstack([fp_r1_4050, fp_cnt_cec, maccs_cec, desc_cec, env_cec]).astype(np.float32)
 
-    # Dự đoán log k_OH và Delta G‡
-    pred_xgb = xgb_logk.predict(X_cec)
-    pred_dnn = predict_dnn_model(dnn_logk, sc_dnn, X_cec)
+    # Dự đoán Zero-Leakage trên 35 chất CECs hoàn toàn mới
+    pred_xgb = xgb_ext_logk.predict(X_cec)
+    pred_dnn = predict_dnn_model(dnn_ext_logk, sc_ext_logk, X_cec)
     pred_ens = best_w * pred_xgb + (1 - best_w) * pred_dnn
-    pred_dG = xgb_dG.predict(X_cec)
+    pred_dG = xgb_ext_dG.predict(X_cec)
 
     # Kiểm tra Applicability Domain (Leverage & Tanimoto)
     X_ad_cec = np.hstack([sc_desc_ad.transform(desc_cec), sc_pca_ad.transform(pca_fp_ad.transform(fp_r2_2048))])
     h_cec = compute_leverage(X_ad_tr, X_ad_cec)
-    tan_mean_cec, tan_max_cec = compute_top_k_tanimoto(fp2048_tr, fp_r2_2048, k=5, exclude_self=False)
+    tan_mean_cec, _ = compute_top_k_tanimoto(fp2048_tr, fp_r2_2048, k=5, exclude_self=False)
 
-    # Xây dựng bảng kết quả sàng lọc
+    y_exp_arr = np.array(cec_exp, dtype=np.float32)
+    ext_r2 = float(r2_score(y_exp_arr, pred_ens))
+    ext_rmse = float(np.sqrt(mean_squared_error(y_exp_arr, pred_ens)))
+    ext_mae = float(mean_absolute_error(y_exp_arr, pred_ens))
+
     rows = []
     for i in range(len(cec_names)):
         mol = Chem.MolFromSmiles(cec_smiles[i])
         mw = round(float(Descriptors.MolWt(mol)), 2) if mol else 0.0
         logk_p = float(pred_ens[i])
         k_oh = 10.0 ** logk_p
-        # Thời gian bán hủy t_1/2 = ln(2) / (k_OH * [HO•]_ss)
-        # 1. Trong bể AOPs tiêu chuẩn ([HO•]_ss = 10^-12 M) -> tính bằng phút (minutes)
         t_half_aop_min = np.log(2) / (k_oh * 1e-12) / 60.0
-        # 2. Trong nước mặt tự nhiên dưới ánh nắng ([HO•]_ss = 10^-16 M) -> tính bằng giờ (hours)
         t_half_nat_hr = np.log(2) / (k_oh * 1e-16) / 3600.0
-
         ad_status = "Inside AD (High Reliability)" if (h_cec[i] <= h_star) else "Borderline High-Leverage"
         err = abs(logk_p - cec_exp[i])
 
@@ -188,6 +232,7 @@ def main():
                 "Category": cec_cats[i],
                 "Canonical_SMILES": cec_smiles[i],
                 "MW_g_mol": mw,
+                "In_Training_Set": "No (0% Leakage)",
                 "Experimental_log_kOH": round(cec_exp[i], 2),
                 "Predicted_log_kOH_Ensemble": round(logk_p, 2),
                 "Predicted_log_kOH_XGBoost": round(float(pred_xgb[i]), 2),
@@ -207,20 +252,22 @@ def main():
     df_cec = pd.DataFrame(rows)
     df_cec.to_excel(os.path.join(TAB_DIR, "cec_screening_predictions.xlsx"), index=False)
 
-    mae_cec = df_cec["Absolute_Error_log_units"].mean()
     in_ad_pct = (df_cec["Applicability_Domain_Status"] == "Inside AD (High Reliability)").mean() * 100
-    print(f"[1] Đã hoàn tất sàng lọc {len(df_cec)} chất ô nhiễm hữu cơ mới nổi (CECs):")
-    print(f"    - Sai số tuyệt đối trung bình (MAE) trên 35 chất CECs = {mae_cec:.3f} log units")
-    print(f"    - Tỷ lệ chất nằm trong miền áp dụng tin cậy (Inside AD) = {in_ad_pct:.1f}%")
+    print(f"[2] Kết quả Kiểm định Ngoại suy Độc lập (Zero-Leakage External Validation, 35 unseen CECs):")
+    print(f"    - External R²   = {ext_r2:.4f}")
+    print(f"    - External RMSE = {ext_rmse:.4f} log units")
+    print(f"    - External MAE  = {ext_mae:.4f} log units")
+    print(f"    - Inside AD     = {in_ad_pct:.1f}% (h* = {h_star:.4f})")
 
     # ── Vẽ Fig 9: Kết quả sàng lọc động học & Thời gian bán hủy AOPs ──────────
-    print("[2] Đang vẽ Fig 9: Sàng lọc động học & Thời gian bán hủy 35 chất CECs (fig9_cec_screening_halflife.png)...")
+    print("[3] Đang vẽ Fig 9: Sàng lọc động học & Thời gian bán hủy 35 chất CECs (fig9_cec_screening_halflife.png)...")
     df_plot = df_cec.sort_values("Predicted_log_kOH_Ensemble", ascending=True).reset_index(drop=True)
 
     fig, axes = plt.subplots(1, 2, figsize=(16.5, 9.5), sharey=True)
     fig.suptitle(
-        "In-Silico Kinetic Screening & AOP Half-Life Prediction for 35 Contaminants of Emerging Concern (CECs)",
-        fontsize=13.5,
+        "Zero-Leakage External Validation & AOP Half-Life Screening for 35 Unseen CECs\n"
+        f"(0/35 CECs in Training | External R² = {ext_r2:.3f}, RMSE = {ext_rmse:.3f}, MAE = {ext_mae:.3f} log units)",
+        fontsize=13,
         fontweight="bold",
         y=0.98,
     )
@@ -246,19 +293,17 @@ def main():
                 break
         bar_colors.append(matched)
 
-    # Panel A: So sánh Predicted vs Experimental log k_OH
     ax = axes[0]
-    ax.barh(y_idx, df_plot["Predicted_log_kOH_Ensemble"], color=bar_colors, alpha=0.82, height=0.68, edgecolor="black", linewidth=0.4, label="Predicted log k_OH (Hybrid Ensemble)")
+    ax.barh(y_idx, df_plot["Predicted_log_kOH_Ensemble"], color=bar_colors, alpha=0.82, height=0.68, edgecolor="black", linewidth=0.4, label="Predicted log k_OH (Zero-Leakage Ensemble)")
     ax.scatter(df_plot["Experimental_log_kOH"], y_idx, color="black", marker="D", s=28, zorder=5, label="Experimental Reference log k_OH")
     ax.set_yticks(y_idx)
     ax.set_yticklabels(df_plot["Pollutant_Name"], fontsize=8.8)
     ax.set_xlim(6.5, 10.6)
     ax.set_xlabel("Second-Order Rate Constant log k_OH (M⁻¹ s⁻¹)", fontsize=10.5)
-    ax.set_title("(A) Predicted vs. Experimental Reactivity (log k_OH)", fontweight="bold", fontsize=11.5)
+    ax.set_title("(A) Unseen External Prediction vs. Experimental log k_OH", fontweight="bold", fontsize=11.5)
     ax.legend(loc="lower right", fontsize=9)
     ax.grid(axis="x", alpha=0.25)
 
-    # Panel B: Thời gian bán hủy t_1/2 trong bể AOPs ([HO•]_ss = 10^-12 M) trên thang log
     ax2 = axes[1]
     ax2.barh(y_idx, df_plot["AOP_HalfLife_min ([HO•]=10^-12 M)"], color=bar_colors, alpha=0.82, height=0.68, edgecolor="black", linewidth=0.4)
     ax2.set_xscale("log")
@@ -269,11 +314,11 @@ def main():
     ax2.legend(loc="upper right", fontsize=9)
     ax2.grid(axis="x", which="both", alpha=0.25)
 
-    plt.tight_layout(rect=[0, 0, 1, 0.95])
+    plt.tight_layout(rect=[0, 0, 1, 0.93])
     plt.savefig(os.path.join(FIG_DIR, "fig9_cec_screening_halflife.png"), dpi=200, bbox_inches="tight")
     plt.close(fig)
 
-    print("✅ HOÀN TẤT GIAI ĐOẠN 6 (CECs IN-SILICO SCREENING CASE STUDY)!")
+    print("✅ HOÀN TẤT GIAI ĐOẠN 6 (v2.0 - ZERO-LEAKAGE EXTERNAL VALIDATION ON 35 UNSEEN CECs)!")
 
 
 if __name__ == "__main__":

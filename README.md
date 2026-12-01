@@ -1,7 +1,7 @@
 # Machine Learning & Explainable AI for Predicting Hydroxyl Radical ($\text{HO}^\bullet$) Reaction Kinetics
 
 **Đề tài:** Ứng dụng học máy trong dự đoán động học phản ứng phân hủy các chất độc hại hữu cơ với gốc hydroxyl  
-**Phiên bản:** `v1.0` (Baseline End-to-End Pipeline: Stages 1–6)  
+**Phiên bản:** `v2.0` (Scientific Rigor Upgrade — GPU Optuna, Zero-Leakage Validation, OECD Y-Randomization & Cross-Architecture SHAP)  
 **Tác giả:** Nguyễn Công Chung (MSV: 22AD004 — Khoa Khoa học Máy tính, VKU)  
 **Giảng viên hướng dẫn:** TS. Nguyễn Văn Bình
 
@@ -26,11 +26,12 @@
 │   ├── raw_zhong_2021_mmc1.xlsx           # Dữ liệu gốc Zhong et al. (2021, CEJ)
 │   └── README_DATASET.md                  # Báo cáo chi tiết nguồn dữ liệu & công thức Eyring
 ├── results/
-│   ├── PIPELINE_REPORT.md                 # Báo cáo tổng hợp kết quả thực nghiệm v1.0
-│   ├── figures/                           # 9 biểu đồ khoa học độ phân giải cao (fig1 -> fig9)
-│   ├── tables/                            # 9 bảng kết quả Excel & JSON tối ưu siêu tham số
+│   ├── PIPELINE_REPORT.md                 # Báo cáo tổng hợp kết quả thực nghiệm v2.0
+│   ├── figures/                           # 12 biểu đồ khoa học độ phân giải cao (fig1 -> fig12)
+│   ├── tables/                            # 12 bảng kết quả Excel & JSON tối ưu siêu tham số
 │   ├── models/                            # Các mô hình đã huấn luyện (XGBoost JSON, PyTorch DNN .pt)
 │   └── features_cache/                    # Ma trận đặc trưng nén (.npz)
+├── ML_HO_Kinetics_Full_Pipeline_v2.ipynb  # Jupyter Notebook tổng hợp toàn bộ quy trình & công cụ dự đoán trực tiếp
 └── requirements.txt
 ```
 
@@ -54,13 +55,19 @@ python code/run_full_pipeline.py
 
 ---
 
-## Tóm tắt Kết quả Phiên bản `v1.0`
+## Tóm tắt Kết quả Phiên bản `v2.0` (GPU RTX 3050 — Zero-Leakage Validated)
 
 | Bài toán / Tập dữ liệu | Mô hình tối ưu | Train $R^2$ | Test $R^2$ | Test RMSE | Test MAE |
 | :--- | :--- | :---: | :---: | :---: | :---: |
-| $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | XGBoost (Optuna) | 0.9617 | **0.7825** | **0.2778** | **0.1915** |
-| $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | Hybrid Ensemble (XGB+DNN) | 0.9525 | **0.7763** | **0.2818** | **0.2008** |
-| $\Delta G^\ddagger$ (`Compound_Level_2023`, kcal/mol) | Hybrid Ensemble (XGB+DNN) | 0.9709 | **0.7921** | **0.3710** | **0.2605** |
-| $\log k_{\text{OH}}$ (`Condition_Level_3900`, $\text{SMILES}+\text{pH}+T$) | Hybrid Ensemble | 0.9795 | **0.8032** | **0.3095** | **0.1846** |
+| $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | Deep Neural Network (DNN - Optuna 30t) | 0.9722 | **0.7123** | **0.3195** | **0.2360** |
+| $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | XGBoost (Optuna 100t) | 0.9770 | **0.7829** | **0.2776** | **0.1909** |
+| $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | Hybrid Ensemble (XGB+DNN, $w=0.625$) | 0.9838 | **0.7806** | **0.2790** | **0.1932** |
+| $\Delta G^\ddagger$ (`Compound_Level_2023`, kcal/mol) | Hybrid Ensemble (XGB+DNN) | 0.9792 | **0.7816** | **0.3804** | **0.2681** |
+| $\log k_{\text{OH}}$ (`Condition_Level_3900`, **Zero-Leakage GroupSplit**) | Hybrid Ensemble (Unseen Compounds) | 0.9545 | **0.7386** | **0.3488** | **0.2477** |
+| $\log k_{\text{OH}}$ (`Condition_Level_3900`, pH/T Interpolation) | Hybrid Ensemble (Interpolation) | 0.9784 | **0.8003** | **0.3117** | **0.1878** |
+| $\log k_{\text{OH}}$ (35 Unseen CECs — **0% Leakage External**) | Hybrid Ensemble (External Refit) | — | **0.6750** | **0.3550** | **0.2007** |
 
-Xem chi tiết toàn bộ phân tích tại [results/PIPELINE_REPORT.md](results/PIPELINE_REPORT.md).
+- **OECD Y-Randomization (30 shuffles):** $R^2_{\text{rand}} = 0.0070$, Todeschini **$cR_p^2 = 0.7794 > 0.50$ (PASS)**.
+- **Cross-Architecture SHAP Agreement (TreeSHAP vs. GradientSHAP):** Per-molecule Pearson **$r = 0.909$**.
+
+Xem chi tiết toàn bộ phân tích và 12 biểu đồ khoa học tại [results/PIPELINE_REPORT.md](results/PIPELINE_REPORT.md).

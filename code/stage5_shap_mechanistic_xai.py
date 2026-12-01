@@ -269,7 +269,10 @@ def main():
         sc_dnn = pickle.load(f)
 
     dnn_model = KineticDNN(
-        in_dim=ckpt["in_dim"], hidden_dims=ckpt["hidden_dims"], dropout=ckpt["dropout"]
+        in_dim=ckpt["in_dim"],
+        hidden_dims=tuple(ckpt["hidden_dims"]),
+        dropout=ckpt["dropout"],
+        act=ckpt.get("act", "relu"),
     ).to(DEVICE)
     dnn_model.load_state_dict(ckpt["model_state"])
     dnn_model.eval()
@@ -471,7 +474,153 @@ def main():
     plt.savefig(os.path.join(FIG_DIR, "fig8_shap_2d_reactive_sites.png"), dpi=200, bbox_inches="tight")
     plt.close(fig)
 
-    print("✅ HOÀN TẤT GIAI ĐOẠN 5 (EXPLAINABLE AI - SHAP & MECHANISTIC VERIFICATION)!")
+    # ── BƯỚC 6: LOCAL SHAP WATERFALL PLOTS CHO 4 PHÂN TỬ TIÊU BIỂU (Fig 10) ──
+    print("[6] Đang vẽ Fig 10: Biểu đồ Local SHAP Waterfall cho 4 phân tử đối lập cơ chế (fig10_shap_waterfall_local.png)...")
+    waterfall_targets = [
+        ("Phenol (Fast: -OH Activating)", "Oc1ccccc1"),
+        ("Nitrobenzene (Slow: -NO2 Deactivating)", "O=[N+]([O-])c1ccccc1"),
+        ("Ibuprofen (Emerging NSAID Drug)", "CC(C)Cc1ccc(C(C)C(=O)O)cc1"),
+        ("Chloroform (Recalcitrant Halogenated DBP)", "ClC(Cl)Cl"),
+    ]
+    base_val = float(np.array(explainer_xgb.expected_value).reshape(-1)[0])
+
+    fig, axes = plt.subplots(2, 2, figsize=(16.5, 11.5))
+    fig.suptitle(
+        "Local SHAP Waterfall Decomposition (E[f(x)] → f(x)) Explaining Individual Pollutant Reactivity",
+        fontsize=14,
+        fontweight="bold",
+        y=0.98,
+    )
+
+    for w_i, (w_title, w_smi) in enumerate(waterfall_targets):
+        r_i, c_i = divmod(w_i, 2)
+        ax = axes[r_i, c_i]
+
+        fp_a = compute_morgan_fps([w_smi], radius=1, n_bits=n_bits)
+        fp_cnt_a, maccs_a = compute_count_morgan_and_maccs([w_smi], radius=2, n_bits=1024)
+        desc_a = compute_2d_descriptors([w_smi])
+        env_a = np.array([[7.0, 25.0]], dtype=np.float32)
+        x_a = np.hstack([fp_a, fp_cnt_a, maccs_a, desc_a, env_a]).astype(np.float32)
+
+        sv = explainer_xgb.shap_values(x_a)[0]
+        pred_v = float(xgb_model.predict(x_a)[0])
+
+        # Chọn top 9 đặc trưng đóng góp mạnh nhất + gộp phần còn lại thành "Other features"
+        order_abs = np.argsort(np.abs(sv))[::-1]
+        top_k = order_abs[:9]
+        other_sum = float(sv[order_abs[9:]].sum())
+
+        labels_w = [pretty_feature_names[j] for j in top_k] + ["Other features (sum)"]
+        vals_w = [float(sv[j]) for j in top_k] + [other_sum]
+
+        # Vẽ từ dưới lên trên: bắt đầu từ base_val, cộng dồn tới pred_v
+        labels_rev = labels_w[::-1]
+        vals_rev = vals_w[::-1]
+        cum = base_val
+        starts = []
+        for v in vals_rev:
+            starts.append(cum)
+            cum += v
+
+        y_pos_w = np.arange(len(vals_rev))
+        bar_cols = ["#d62728" if v >= 0 else "#1f77b4" for v in vals_rev]
+        ax.barh(y_pos_w, vals_rev, left=starts, color=bar_cols, edgecolor="black", linewidth=0.5, height=0.62)
+        ax.axvline(base_val, color="#555555", linestyle=":", lw=1.2, label=f"Base E[f(x)] = {base_val:.2f}")
+        ax.axvline(pred_v, color="#111111", linestyle="--", lw=1.4, label=f"Predicted f(x) = {pred_v:.2f}")
+
+        for yi, st, v in zip(y_pos_w, starts, vals_rev):
+            end_x = st + v
+            ha = "left" if v >= 0 else "right"
+            offset = 0.02 if v >= 0 else -0.02
+            ax.text(end_x + offset, yi, f"{v:+.3f}", va="center", ha=ha, fontsize=8.2, fontweight="bold")
+
+        ax.set_yticks(y_pos_w)
+        ax.set_yticklabels(labels_rev, fontsize=8.5)
+        ax.set_xlabel("Predicted log k_OH (M⁻¹ s⁻¹)", fontsize=10)
+        ax.set_title(f"{w_title}  |  f(x) = {pred_v:.2f}", fontweight="bold", fontsize=11)
+        ax.legend(loc="lower right", fontsize=8.5)
+        ax.grid(axis="x", alpha=0.25)
+
+    plt.tight_layout(rect=[0, 0, 1, 0.94])
+    plt.savefig(os.path.join(FIG_DIR, "fig10_shap_waterfall_local.png"), dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    # ── BƯỚC 7: ĐỐI CHIẾU CƠ CHẾ TREESHAP (XGBOOST) VS. GRADIENTSHAP (DNN) (Fig 11) ──
+    print("[7] Đang vẽ Fig 11: Đối chiếu TreeSHAP (XGBoost) vs. GradientSHAP (DNN) (fig11_shap_xgb_vs_dnn_comparison.png)...")
+    from scipy.stats import spearmanr
+
+    shap_xgb_te = shap_values_xgb[idx_te]
+    imp_xgb_te = np.abs(shap_xgb_te).mean(axis=0)
+    imp_dnn_te = np.abs(shap_values_dnn_te).mean(axis=0)
+
+    # Chuẩn hóa tỷ trọng tương đối (%) để so sánh trực tiếp 2 kiến trúc khác nhau
+    imp_xgb_norm = imp_xgb_te / max(imp_xgb_te.sum(), 1e-8) * 100.0
+    imp_dnn_norm = imp_dnn_te / max(imp_dnn_te.sum(), 1e-8) * 100.0
+
+    top15_idx = top25_idx[:15]
+    top15_labels = [pretty_feature_names[i] for i in top15_idx]
+
+    # Tính tương quan Spearman trên top 100 đặc trưng có hoạt tính cao nhất
+    top100_union = np.argsort(imp_xgb_norm + imp_dnn_norm)[::-1][:100]
+    rho_imp, p_imp = spearmanr(imp_xgb_norm[top100_union], imp_dnn_norm[top100_union])
+
+    # Tổng đóng góp SHAP của mỗi phân tử trên tập Test (độ lệch so với base value)
+    mol_sum_xgb = shap_xgb_te.sum(axis=1)
+    mol_sum_dnn = shap_values_dnn_te.sum(axis=1)
+    r_mol = float(np.corrcoef(mol_sum_xgb, mol_sum_dnn)[0, 1])
+
+    df_cmp_shap = pd.DataFrame(
+        {
+            "Rank_XGB": np.arange(1, 16),
+            "Feature": top15_labels,
+            "TreeSHAP_XGB_Share_Pct": np.round(imp_xgb_norm[top15_idx], 3),
+            "GradientSHAP_DNN_Share_Pct": np.round(imp_dnn_norm[top15_idx], 3),
+        }
+    )
+    df_cmp_shap.to_excel(os.path.join(TAB_DIR, "shap_xgb_vs_dnn_comparison.xlsx"), index=False)
+
+    fig, axes = plt.subplots(1, 2, figsize=(15.5, 6.5))
+    fig.suptitle(
+        "Cross-Architecture Mechanistic Consistency: TreeSHAP (XGBoost) vs. GradientSHAP (DNN) on Test Set",
+        fontsize=13,
+        fontweight="bold",
+        y=1.01,
+    )
+
+    ax = axes[0]
+    y_p = np.arange(15)[::-1]
+    h_bar = 0.36
+    ax.barh(y_p + h_bar / 2, imp_xgb_norm[top15_idx], height=h_bar, color="#1f77b4", label="TreeSHAP (XGBoost)")
+    ax.barh(y_p - h_bar / 2, imp_dnn_norm[top15_idx], height=h_bar, color="#ff7f0e", label="GradientSHAP (DNN)")
+    ax.set_yticks(y_p)
+    ax.set_yticklabels(top15_labels, fontsize=8.8)
+    ax.set_xlabel("Relative Attribution Share (% of Total |SHAP|)")
+    ax.set_title(f"(A) Top-15 Feature Importance Agreement (Spearman ρ = {rho_imp:.3f})", fontweight="bold")
+    ax.legend(loc="lower right", fontsize=9)
+    ax.grid(axis="x", alpha=0.25)
+
+    ax = axes[1]
+    ax.scatter(mol_sum_xgb, mol_sum_dnn, alpha=0.72, s=36, color="#2ca02c", edgecolors="black", linewidth=0.35)
+    lo_s = min(mol_sum_xgb.min(), mol_sum_dnn.min()) - 0.15
+    hi_s = max(mol_sum_xgb.max(), mol_sum_dnn.max()) + 0.15
+    ax.plot([lo_s, hi_s], [lo_s, hi_s], "r--", lw=1.5, label="Ideal Agreement (y = x)")
+    ax.set_xlim(lo_s, hi_s)
+    ax.set_ylim(lo_s, hi_s)
+    ax.set_xlabel("Total TreeSHAP Shift per Molecule (XGBoost, log units)")
+    ax.set_ylabel("Total GradientSHAP Shift per Molecule (DNN, log units)")
+    ax.set_title(f"(B) Per-Molecule Attribution Consistency (Pearson r = {r_mol:.3f})", fontweight="bold")
+    ax.legend(loc="upper left", fontsize=9)
+    ax.grid(alpha=0.25)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(FIG_DIR, "fig11_shap_xgb_vs_dnn_comparison.png"), dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    print(
+        f"  -> Đối chiếu TreeSHAP vs. GradientSHAP: Spearman ρ(top-100) = {rho_imp:.3f} (p={p_imp:.2e}) | "
+        f"Per-molecule Pearson r = {r_mol:.3f}"
+    )
+    print("✅ HOÀN TẤT GIAI ĐOẠN 5 (v2.0 - GLOBAL, WATERFALL, 2D MAPS & XGB-VS-DNN SHAP)!")
 
 
 if __name__ == "__main__":
