@@ -62,12 +62,16 @@ python code/run_full_pipeline.py
 | $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | Deep Neural Network (DNN - Optuna 30t) | 0.9722 | **0.7123** | **0.3195** | **0.2360** |
 | $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | XGBoost (Optuna 100t) | 0.9770 | **0.7829** | **0.2776** | **0.1909** |
 | $\log k_{\text{OH}}$ (`Compound_Level_2023`, $n = 2,023$) | Hybrid Ensemble (XGB+DNN, $w=0.625$) | 0.9838 | **0.7806** | **0.2790** | **0.1932** |
+| $\log k_{\text{OH}}$ (`Bemis-Murcko Scaffold Split`, 0% Ring Overlap) | Hybrid Ensemble (XGB+DNN) | 0.9830 | **0.5387** | **0.5613** | **0.3696** |
 | $\Delta G^\ddagger$ (`Compound_Level_2023`, kcal/mol) | Hybrid Ensemble (XGB+DNN) | 0.9792 | **0.7816** | **0.3804** | **0.2681** |
 | $\log k_{\text{OH}}$ (`Condition_Level_3900`, **Zero-Leakage GroupSplit**) | Hybrid Ensemble (Unseen Compounds) | 0.9545 | **0.7386** | **0.3488** | **0.2477** |
 | $\log k_{\text{OH}}$ (`Condition_Level_3900`, pH/T Interpolation) | Hybrid Ensemble (Interpolation) | 0.9784 | **0.8003** | **0.3117** | **0.1878** |
-| $\log k_{\text{OH}}$ (35 Unseen CECs — **0% Leakage External**) | Hybrid Ensemble (External Refit) | — | **0.6750** | **0.3550** | **0.2007** |
+| $\log k_{\text{OH}}$ (35 Unseen CECs — **0% Leakage 14-char InChIKey**) | Hybrid Ensemble (External Refit) | — | **0.7161** | **0.3317** | **0.1845** |
 
+- **Tỷ lệ dự đoán trong khoảng $\pm 0.3$ / $\pm 0.5$ log units:** XGBoost **`80.89% / 92.00%`**, Hybrid Ensemble **`79.56% / 90.22%`** (Hold-Out Test); **`88.57% / 94.29%`** (35 Unseen CECs); **`57.92% / 75.74%`** (Bemis-Murcko Scaffold Split).
+- **Lọc đặc trưng chống đa cộng tuyến ($|r| \le 0.90$, bit occupancy $\ge 1\%$, giảm 83.6% chiều: $5,263 \to 862$):** XGBoost (862d) đạt `Val R² = 0.7110, Test R² = 0.7737, ±0.3 log = 81.8%`; Compact Funnel MLP (512→256→128) đạt `Test R² = 0.6486, ±0.5 log = 84.0%`.
 - **OECD Y-Randomization (30 shuffles):** $R^2_{\text{rand}} = 0.0070$, Todeschini **$cR_p^2 = 0.7794 > 0.50$ (PASS)**.
-- **Cross-Architecture SHAP Agreement (TreeSHAP vs. GradientSHAP):** Per-molecule Pearson **$r = 0.909$**.
+- **OECD Williams Plot (chuẩn hóa OOF CV $\sigma = 0.4101$):** Test AD Coverage = **`94.67%`** (Inside AD RMSE `0.2744` vs. Outside AD RMSE `0.3517`).
+- **Cross-Architecture SHAP (TreeSHAP vs. GradientSHAP):** Prediction-Shift Pearson **$r = 0.908$**, Per-Molecule SHAP Vector Cosine Similarity **mean $= 0.438$** (median $= 0.444$).
 
-Xem chi tiết toàn bộ phân tích và 12 biểu đồ khoa học tại [results/PIPELINE_REPORT.md](results/PIPELINE_REPORT.md).
+Xem chi tiết toàn bộ phân tích và 14 biểu đồ khoa học tại [results/PIPELINE_REPORT.md](results/PIPELINE_REPORT.md).

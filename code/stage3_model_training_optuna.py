@@ -39,6 +39,8 @@ import optuna
 optuna.logging.set_verbosity(optuna.logging.WARNING)
 
 import xgboost as xgb
+from rdkit import Chem
+from rdkit.Chem.Scaffolds import MurckoScaffold
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.svm import SVR
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
@@ -80,11 +82,58 @@ os.makedirs(MODEL_DIR, exist_ok=True)
 
 
 def calc_metrics(y_true, y_pred):
+    y_true = np.asarray(y_true, dtype=np.float64)
+    y_pred = np.asarray(y_pred, dtype=np.float64)
     return {
         "R2": round(float(r2_score(y_true, y_pred)), 4),
         "RMSE": round(float(np.sqrt(mean_squared_error(y_true, y_pred))), 4),
         "MAE": round(float(mean_absolute_error(y_true, y_pred)), 4),
+        "Within_0.5_Pct": round(float(np.mean(np.abs(y_true - y_pred) <= 0.5) * 100.0), 2),
     }
+
+
+def bemis_murcko_scaffold_split(df_comp, val_frac=0.10, test_frac=0.10, seed=RANDOM_SEED):
+    """
+    Phân chia tập Train / Val / Test theo khung phân tử Bemis-Murcko (Scaffold Split):
+    - Các hợp chất có cùng vòng khung Bemis-Murcko được gom vào cùng 1 nhóm (0% trùng khung vòng giữa Train và Test).
+    - Các hợp chất mạch hở không có vòng (scaffold rỗng) được nhóm theo 14-char InChIKey để tránh dồn toàn bộ vào 1 tập.
+    """
+    scaffold_groups = {}
+    ring_scaffolds = []
+    for idx, row in df_comp.iterrows():
+        smi = str(row["Canonical_SMILES"])
+        mol = Chem.MolFromSmiles(smi)
+        scaf = MurckoScaffold.MurckoScaffoldSmiles(mol=mol, includeChirality=False) if mol is not None else ""
+        ring_scaffolds.append(scaf)
+        grp_key = scaf if scaf else f"ACYCLIC_{str(row.get('InChIKey', smi))[:14]}"
+        scaffold_groups.setdefault(grp_key, []).append(idx)
+
+    # Sắp xếp nhóm theo kích thước giảm dần (deterministic) và xen kẽ nhẹ theo seed cho các nhóm cùng kích thước
+    rng = np.random.default_rng(seed)
+    items = list(scaffold_groups.items())
+    rng.shuffle(items)
+    items.sort(key=lambda kv: len(kv[1]), reverse=True)
+
+    n_total = len(df_comp)
+    n_test_target = int(round(n_total * test_frac))
+    n_val_target = int(round(n_total * val_frac))
+    n_train_target = n_total - n_test_target - n_val_target
+
+    tr_idx, vl_idx, te_idx = [], [], []
+    for _, idxs in items:
+        if len(tr_idx) + len(idxs) <= n_train_target:
+            tr_idx.extend(idxs)
+        elif len(vl_idx) + len(idxs) <= n_val_target:
+            vl_idx.extend(idxs)
+        else:
+            te_idx.extend(idxs)
+
+    # Kiểm chứng 0% trùng Bemis-Murcko ring scaffold giữa Train và Test
+    tr_scafs = {ring_scaffolds[i] for i in tr_idx if ring_scaffolds[i]}
+    te_scafs = {ring_scaffolds[i] for i in te_idx if ring_scaffolds[i]}
+    assert len(tr_scafs.intersection(te_scafs)) == 0, "Scaffold leakage detected between Train and Test!"
+
+    return np.array(tr_idx), np.array(vl_idx), np.array(te_idx), ring_scaffolds
 
 
 class SelectiveScaler:
@@ -407,94 +456,103 @@ def main():
     X_tr, X_vl, X_te = X_hybrid[idx_tr], X_hybrid[idx_vl], X_hybrid[idx_te]
     y_tr, y_vl, y_te = y_logk[idx_tr], y_logk[idx_vl], y_logk[idx_te]
 
-    # ── BƯỚC 2A: OPTUNA TPE 100 TRIALS CHO XGBOOST TRÊN GPU ──────────────────
-    print(f"\n[3A] Tối ưu hóa siêu tham số XGBoost bằng Optuna TPE (100 trials trên {XGB_DEVICE.upper()})...")
+    # ── BƯỚC 2A & 2B: OPTUNA TPE (HOẶC TÁI SỬ DỤNG SIÊU THAM SỐ ĐÃ LƯU) ───────
+    reuse_optuna = os.environ.get("REUSE_OPTUNA", "0") == "1"
+    optuna_json_path = os.path.join(TAB_DIR, "optuna_best_params.json")
+    if reuse_optuna and os.path.exists(optuna_json_path):
+        with open(optuna_json_path, "r", encoding="utf-8") as f:
+            cached_opt = json.load(f)
+        best_xgb_params = cached_opt["best_xgb_params"]
+        best_dnn_cfg = dict(cached_opt["best_dnn_config"])
+        best_dnn_cfg["hidden_dims"] = tuple(best_dnn_cfg["hidden_dims"])
+        print(f"\n[3A-3B] Tái sử dụng siêu tham số Optuna tối ưu đã lưu tại {optuna_json_path} (REUSE_OPTUNA=1).")
+    else:
+        print(f"\n[3A] Tối ưu hóa siêu tham số XGBoost bằng Optuna TPE (100 trials trên {XGB_DEVICE.upper()})...")
 
-    def objective_xgb(trial):
-        params = {
-            "n_estimators": trial.suggest_int("n_estimators", 500, 1400, step=100),
-            "max_depth": trial.suggest_int("max_depth", 5, 11),
-            "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.12, log=True),
-            "subsample": trial.suggest_float("subsample", 0.65, 0.95),
-            "colsample_bytree": trial.suggest_float("colsample_bytree", 0.25, 0.85),
-            "min_child_weight": trial.suggest_float("min_child_weight", 0.5, 5.0),
-            "reg_alpha": trial.suggest_float("reg_alpha", 0.02, 1.5, log=True),
-            "reg_lambda": trial.suggest_float("reg_lambda", 0.3, 4.0, log=True),
-            "gamma": trial.suggest_float("gamma", 0.0, 0.20),
-            "early_stopping_rounds": 45,
-            "tree_method": "hist",
-            "device": XGB_DEVICE,
-            "random_state": RANDOM_SEED,
-            "n_jobs": -1,
-            "verbosity": 0,
-        }
-        model = xgb.XGBRegressor(**params)
-        model.fit(X_tr, y_tr, eval_set=[(X_vl, y_vl)], verbose=False)
-        pred_vl = model.predict(X_vl)
-        return float(np.sqrt(mean_squared_error(y_vl, pred_vl)))
+        def objective_xgb(trial):
+            params = {
+                "n_estimators": trial.suggest_int("n_estimators", 500, 1400, step=100),
+                "max_depth": trial.suggest_int("max_depth", 5, 11),
+                "learning_rate": trial.suggest_float("learning_rate", 0.02, 0.12, log=True),
+                "subsample": trial.suggest_float("subsample", 0.65, 0.95),
+                "colsample_bytree": trial.suggest_float("colsample_bytree", 0.25, 0.85),
+                "min_child_weight": trial.suggest_float("min_child_weight", 0.5, 5.0),
+                "reg_alpha": trial.suggest_float("reg_alpha", 0.02, 1.5, log=True),
+                "reg_lambda": trial.suggest_float("reg_lambda", 0.3, 4.0, log=True),
+                "gamma": trial.suggest_float("gamma", 0.0, 0.20),
+                "early_stopping_rounds": 45,
+                "tree_method": "hist",
+                "device": XGB_DEVICE,
+                "random_state": RANDOM_SEED,
+                "n_jobs": -1,
+                "verbosity": 0,
+            }
+            model = xgb.XGBRegressor(**params)
+            model.fit(X_tr, y_tr, eval_set=[(X_vl, y_vl)], verbose=False)
+            pred_vl = model.predict(X_vl)
+            return float(np.sqrt(mean_squared_error(y_vl, pred_vl)))
 
-    study_xgb = optuna.create_study(
-        direction="minimize", sampler=optuna.samplers.TPESampler(seed=RANDOM_SEED)
-    )
-    study_xgb.optimize(objective_xgb, n_trials=100, show_progress_bar=False)
-    best_xgb_params = study_xgb.best_params
-    print(f"    -> Optuna Best XGBoost (100 trials) Val RMSE = {study_xgb.best_value:.4f}")
-    study_xgb.trials_dataframe().to_excel(os.path.join(TAB_DIR, "optuna_xgboost_trials.xlsx"), index=False)
-
-    # ── BƯỚC 2B: OPTUNA TPE 30 TRIALS CHO DEEP NEURAL NETWORK (DNN) TRÊN GPU ─
-    print(f"[3B] Tối ưu hóa kiến trúc & siêu tham số DNN bằng Optuna TPE (30 trials trên {DEVICE})...")
-
-    def objective_dnn(trial):
-        n_layers = trial.suggest_int("n_layers", 2, 4)
-        h0 = trial.suggest_categorical("hidden_0", [512, 768, 1024, 1520])
-        shrink = trial.suggest_categorical("shrink_factor", [0.5, 0.75, 1.0])
-        hidden_dims = tuple(max(128, int(h0 * (shrink ** i))) for i in range(n_layers))
-        dropout = trial.suggest_float("dropout", 0.05, 0.35)
-        act = trial.suggest_categorical("activation", ["relu", "silu"])
-        lr = trial.suggest_float("lr", 2e-4, 2e-3, log=True)
-        l1_rate = trial.suggest_float("l1_rate", 1e-6, 1e-4, log=True)
-        l2_rate = trial.suggest_float("l2_rate", 1e-4, 1e-2, log=True)
-        batch_size = trial.suggest_categorical("batch_size", [64, 96, 128])
-
-        m_dnn, sc_d, _, _ = train_dnn_model(
-            X_tr,
-            y_tr,
-            X_vl,
-            y_vl,
-            bin_dim=BIN_DIM,
-            hidden_dims=hidden_dims,
-            dropout=dropout,
-            act=act,
-            lr=lr,
-            l1_rate=l1_rate,
-            l2_rate=l2_rate,
-            batch_size=batch_size,
-            max_epochs=130,
-            patience=22,
+        study_xgb = optuna.create_study(
+            direction="minimize", sampler=optuna.samplers.TPESampler(seed=RANDOM_SEED)
         )
-        pred_vl = predict_dnn_model(m_dnn, sc_d, X_vl)
-        return float(np.sqrt(mean_squared_error(y_vl, pred_vl)))
+        study_xgb.optimize(objective_xgb, n_trials=100, show_progress_bar=False)
+        best_xgb_params = study_xgb.best_params
+        print(f"    -> Optuna Best XGBoost (100 trials) Val RMSE = {study_xgb.best_value:.4f}")
+        study_xgb.trials_dataframe().to_excel(os.path.join(TAB_DIR, "optuna_xgboost_trials.xlsx"), index=False)
 
-    study_dnn = optuna.create_study(
-        direction="minimize", sampler=optuna.samplers.TPESampler(seed=RANDOM_SEED)
-    )
-    study_dnn.optimize(objective_dnn, n_trials=30, show_progress_bar=False)
-    bp_dnn = study_dnn.best_params
-    best_dnn_hidden = tuple(
-        max(128, int(bp_dnn["hidden_0"] * (bp_dnn["shrink_factor"] ** i)))
-        for i in range(bp_dnn["n_layers"])
-    )
-    best_dnn_cfg = {
-        "hidden_dims": best_dnn_hidden,
-        "dropout": bp_dnn["dropout"],
-        "act": bp_dnn["activation"],
-        "lr": bp_dnn["lr"],
-        "l1_rate": bp_dnn["l1_rate"],
-        "l2_rate": bp_dnn["l2_rate"],
-        "batch_size": bp_dnn["batch_size"],
-    }
-    print(f"    -> Optuna Best DNN (30 trials) Val RMSE = {study_dnn.best_value:.4f} | Config: {best_dnn_cfg}")
-    study_dnn.trials_dataframe().to_excel(os.path.join(TAB_DIR, "optuna_dnn_trials.xlsx"), index=False)
+        print(f"[3B] Tối ưu hóa kiến trúc & siêu tham số DNN bằng Optuna TPE (30 trials trên {DEVICE})...")
+
+        def objective_dnn(trial):
+            n_layers = trial.suggest_int("n_layers", 2, 4)
+            h0 = trial.suggest_categorical("hidden_0", [512, 768, 1024, 1520])
+            shrink = trial.suggest_categorical("shrink_factor", [0.5, 0.75, 1.0])
+            hidden_dims = tuple(max(128, int(h0 * (shrink ** i))) for i in range(n_layers))
+            dropout = trial.suggest_float("dropout", 0.05, 0.35)
+            act = trial.suggest_categorical("activation", ["relu", "silu"])
+            lr = trial.suggest_float("lr", 2e-4, 2e-3, log=True)
+            l1_rate = trial.suggest_float("l1_rate", 1e-6, 1e-4, log=True)
+            l2_rate = trial.suggest_float("l2_rate", 1e-4, 1e-2, log=True)
+            batch_size = trial.suggest_categorical("batch_size", [64, 96, 128])
+
+            m_dnn, sc_d, _, _ = train_dnn_model(
+                X_tr,
+                y_tr,
+                X_vl,
+                y_vl,
+                bin_dim=BIN_DIM,
+                hidden_dims=hidden_dims,
+                dropout=dropout,
+                act=act,
+                lr=lr,
+                l1_rate=l1_rate,
+                l2_rate=l2_rate,
+                batch_size=batch_size,
+                max_epochs=130,
+                patience=22,
+            )
+            pred_vl = predict_dnn_model(m_dnn, sc_d, X_vl)
+            return float(np.sqrt(mean_squared_error(y_vl, pred_vl)))
+
+        study_dnn = optuna.create_study(
+            direction="minimize", sampler=optuna.samplers.TPESampler(seed=RANDOM_SEED)
+        )
+        study_dnn.optimize(objective_dnn, n_trials=30, show_progress_bar=False)
+        bp_dnn = study_dnn.best_params
+        best_dnn_hidden = tuple(
+            max(128, int(bp_dnn["hidden_0"] * (bp_dnn["shrink_factor"] ** i)))
+            for i in range(bp_dnn["n_layers"])
+        )
+        best_dnn_cfg = {
+            "hidden_dims": best_dnn_hidden,
+            "dropout": bp_dnn["dropout"],
+            "act": bp_dnn["activation"],
+            "lr": bp_dnn["lr"],
+            "l1_rate": bp_dnn["l1_rate"],
+            "l2_rate": bp_dnn["l2_rate"],
+            "batch_size": bp_dnn["batch_size"],
+        }
+        print(f"    -> Optuna Best DNN (30 trials) Val RMSE = {study_dnn.best_value:.4f} | Config: {best_dnn_cfg}")
+        study_dnn.trials_dataframe().to_excel(os.path.join(TAB_DIR, "optuna_dnn_trials.xlsx"), index=False)
 
     # ── BƯỚC 3: HUẤN LUYỆN & ĐỐI CHUẨN 5 MÔ HÌNH TRÊN BÀI TOÁN LOG k_OH ─────
     print("\n[4] Huấn luyện & đối chuẩn 5 mô hình tối ưu (RF, SVR, DNN, XGBoost, Hybrid Ensemble)...")
@@ -569,9 +627,9 @@ def main():
     }
 
     benchmark_rows = []
-    print("\n" + "-" * 92)
-    print(f"{'Model Architecture':<40} | {'Train R²':>8} | {'Val R²':>8} | {'Test R²':>8} | {'Test RMSE':>9} | {'Test MAE':>8}")
-    print("-" * 92)
+    print("\n" + "-" * 106)
+    print(f"{'Model Architecture':<40} | {'Train R²':>8} | {'Val R²':>8} | {'Test R²':>8} | {'Test RMSE':>9} | {'Test MAE':>8} | {'±0.5 log%':>9}")
+    print("-" * 106)
     for m_name, (ptr, pvl, pte) in model_preds.items():
         mtr, mvl, mte = calc_metrics(y_tr, ptr), calc_metrics(y_vl, pvl), calc_metrics(y_te, pte)
         benchmark_rows.append(
@@ -588,12 +646,13 @@ def main():
                 "Test_R2": mte["R2"],
                 "Test_RMSE": mte["RMSE"],
                 "Test_MAE": mte["MAE"],
+                "Test_Within_0.5_Pct": mte["Within_0.5_Pct"],
             }
         )
         print(
-            f"{m_name:<40} | {mtr['R2']:>8.4f} | {mvl['R2']:>8.4f} | {mte['R2']:>8.4f} | {mte['RMSE']:>9.4f} | {mte['MAE']:>8.4f}"
+            f"{m_name:<40} | {mtr['R2']:>8.4f} | {mvl['R2']:>8.4f} | {mte['R2']:>8.4f} | {mte['RMSE']:>9.4f} | {mte['MAE']:>8.4f} | {mte['Within_0.5_Pct']:>8.2f}%"
         )
-    print("-" * 92)
+    print("-" * 106)
 
     # ── BƯỚC 4A: FULL 5-FOLD STRATIFIED CV TRÊN TOÀN BỘ 2,023 HỢP CHẤT ───────
     print("\n[5A] Thẩm định chéo Full 5-Fold Stratified CV trên TOÀN BỘ 2,023 hợp chất (100% Out-of-Fold)...")
@@ -728,6 +787,148 @@ def main():
 
     pd.DataFrame(cv_rows).to_excel(os.path.join(TAB_DIR, "cross_validation_5fold_results.xlsx"), index=False)
 
+    # ── BƯỚC 4C: BEMIS-MURCKO SCAFFOLD SPLIT (NGOẠI SUY KHUNG PHÂN TỬ MỚI) ────
+    print("\n[5C] Thẩm định ngoại suy khung phân tử Bemis-Murcko Scaffold Split (0% trùng khung vòng)...")
+    sc_tr, sc_vl, sc_te, _ = bemis_murcko_scaffold_split(df_comp, val_frac=0.10, test_frac=0.10, seed=RANDOM_SEED)
+    xgb_scaf = xgb.XGBRegressor(
+        **best_xgb_params,
+        early_stopping_rounds=45,
+        tree_method="hist",
+        device=XGB_DEVICE,
+        random_state=RANDOM_SEED,
+        n_jobs=-1,
+        verbosity=0,
+    )
+    xgb_scaf.fit(X_hybrid[sc_tr], y_logk[sc_tr], eval_set=[(X_hybrid[sc_vl], y_logk[sc_vl])], verbose=False)
+    dnn_scaf, sc_dnn_scaf, _, _ = train_dnn_model(
+        X_hybrid[sc_tr],
+        y_logk[sc_tr],
+        X_hybrid[sc_vl],
+        y_logk[sc_vl],
+        bin_dim=BIN_DIM,
+        max_epochs=180,
+        patience=28,
+        **best_dnn_cfg,
+    )
+    ps_xgb_tr, ps_xgb_vl, ps_xgb_te = (
+        xgb_scaf.predict(X_hybrid[sc_tr]),
+        xgb_scaf.predict(X_hybrid[sc_vl]),
+        xgb_scaf.predict(X_hybrid[sc_te]),
+    )
+    ps_dnn_tr, ps_dnn_vl, ps_dnn_te = (
+        predict_dnn_model(dnn_scaf, sc_dnn_scaf, X_hybrid[sc_tr]),
+        predict_dnn_model(dnn_scaf, sc_dnn_scaf, X_hybrid[sc_vl]),
+        predict_dnn_model(dnn_scaf, sc_dnn_scaf, X_hybrid[sc_te]),
+    )
+    ps_ens_tr = best_w * ps_xgb_tr + (1 - best_w) * ps_dnn_tr
+    ps_ens_vl = best_w * ps_xgb_vl + (1 - best_w) * ps_dnn_vl
+    ps_ens_te = best_w * ps_xgb_te + (1 - best_w) * ps_dnn_te
+
+    ms_tr = calc_metrics(y_logk[sc_tr], ps_ens_tr)
+    ms_vl = calc_metrics(y_logk[sc_vl], ps_ens_vl)
+    ms_te = calc_metrics(y_logk[sc_te], ps_ens_te)
+    ms_xgb_te = calc_metrics(y_logk[sc_te], ps_xgb_te)
+    ms_dnn_te = calc_metrics(y_logk[sc_te], ps_dnn_te)
+    print(
+        f"    -> Bemis-Murcko Scaffold Split (Train={len(sc_tr)}, Val={len(sc_vl)}, Test={len(sc_te)}, 0% ring scaffold overlap):\n"
+        f"       Hybrid Ensemble: Test R²={ms_te['R2']:.4f}, RMSE={ms_te['RMSE']:.4f}, MAE={ms_te['MAE']:.4f}, ±0.5 log%={ms_te['Within_0.5_Pct']:.2f}%\n"
+        f"       XGBoost: Test R²={ms_xgb_te['R2']:.4f}, RMSE={ms_xgb_te['RMSE']:.4f} | DNN: Test R²={ms_dnn_te['R2']:.4f}, RMSE={ms_dnn_te['RMSE']:.4f}"
+    )
+
+    # Phân tích mức suy giảm sai số (MAE) theo độ tương đồng Tanimoto trên tập Scaffold Test
+    fp2048_all = comp_npz["r2_b2048"].astype(np.float32)
+    dot_sc = fp2048_all[sc_te] @ fp2048_all[sc_tr].T
+    na_sc = fp2048_all[sc_te].sum(axis=1, keepdims=True)
+    nb_sc = fp2048_all[sc_tr].sum(axis=1, keepdims=True).T
+    den_sc = na_sc + nb_sc - dot_sc
+    sim_sc = np.divide(dot_sc, den_sc, out=np.zeros_like(dot_sc), where=den_sc > 0)
+    top5_tan_sc = np.sort(sim_sc, axis=1)[:, -5:].mean(axis=1)
+    abs_err_sc = np.abs(y_logk[sc_te] - ps_ens_te)
+
+    bins_sc = [0.0, 0.25, 0.35, 0.45, 1.01]
+    labels_sc = ["Low (<0.25)", "Moderate (0.25–0.35)", "High (0.35–0.45)", "Very High (>0.45)"]
+    df_sc_zones = (
+        pd.DataFrame({"Tanimoto_Zone": pd.cut(top5_tan_sc, bins=bins_sc, labels=labels_sc), "Abs_Error": abs_err_sc})
+        .groupby("Tanimoto_Zone", observed=False)["Abs_Error"]
+        .agg(Count="count", MAE="mean", Median_AE="median", Within_0_5_Pct=lambda s: float((s <= 0.5).mean() * 100) if len(s) else 0.0)
+        .reset_index()
+    )
+
+    scaf_summary_df = pd.DataFrame(
+        [
+            {"Model": "XGBoost (Optuna)", "Train_N": len(sc_tr), "Test_N": len(sc_te), **ms_xgb_te},
+            {"Model": "DNN (Optuna)", "Train_N": len(sc_tr), "Test_N": len(sc_te), **ms_dnn_te},
+            {"Model": f"Hybrid Ensemble (w={best_w:.2f})", "Train_N": len(sc_tr), "Test_N": len(sc_te), **ms_te},
+        ]
+    )
+    with pd.ExcelWriter(os.path.join(TAB_DIR, "scaffold_split_results.xlsx"), engine="openpyxl") as writer:
+        scaf_summary_df.to_excel(writer, sheet_name="Scaffold_Metrics", index=False)
+        df_sc_zones.to_excel(writer, sheet_name="Tanimoto_Degradation", index=False)
+
+    # Vẽ Fig 13: Bemis-Murcko Scaffold Split Parity Plot & Tanimoto Error Degradation
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5.8))
+    fig.suptitle(
+        "Bemis-Murcko Scaffold Split Generalization & Tanimoto Similarity Error Degradation\n"
+        f"(0% Ring Scaffold Overlap | Test n={len(sc_te)} | R²={ms_te['R2']:.3f}, RMSE={ms_te['RMSE']:.3f}, ±0.5 log={ms_te['Within_0.5_Pct']:.1f}%)",
+        fontsize=12.5,
+        fontweight="bold",
+        y=1.02,
+    )
+    ax = axes[0]
+    sc_plot = ax.scatter(y_logk[sc_te], ps_ens_te, c=top5_tan_sc, cmap="viridis", alpha=0.82, s=36, edgecolors="black", linewidth=0.3)
+    plt.colorbar(sc_plot, ax=ax, label="Top-5 Tanimoto Similarity to Train")
+    lims_sc = [5.8, 11.2]
+    ax.plot(lims_sc, lims_sc, "k--", lw=1.4, label="Ideal (y = x)")
+    ax.plot(lims_sc, [l + 0.5 for l in lims_sc], "r:", lw=1.0, alpha=0.7, label="±0.5 log unit band")
+    ax.plot(lims_sc, [l - 0.5 for l in lims_sc], "r:", lw=1.0, alpha=0.7)
+    ax.set_xlim(lims_sc)
+    ax.set_ylim(lims_sc)
+    ax.set_xlabel("Experimental log k_OH (M⁻¹ s⁻¹)")
+    ax.set_ylabel("Predicted log k_OH (M⁻¹ s⁻¹)")
+    ax.set_title("(A) Unseen Scaffold Hold-Out Parity Plot", fontweight="bold")
+    ax.legend(loc="upper left", fontsize=8.5)
+    ax.grid(alpha=0.25)
+
+    ax = axes[1]
+    bars_sc = ax.bar(
+        df_sc_zones["Tanimoto_Zone"].astype(str),
+        df_sc_zones["MAE"].fillna(0.0),
+        color=["#d62728", "#ff7f0e", "#2ca02c", "#1f77b4"],
+        width=0.52,
+        edgecolor="black",
+        linewidth=0.6,
+    )
+    for b, cnt in zip(bars_sc, df_sc_zones["Count"]):
+        h = b.get_height()
+        ax.annotate(f"MAE={h:.2f}\n(n={int(cnt)})", xy=(b.get_x() + b.get_width() / 2, h), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
+    ax.set_ylim(0, max(df_sc_zones["MAE"].fillna(0.0).max(), 0.2) * 1.28)
+    ax.set_xlabel("Top-5 Tanimoto Similarity to Training Scaffolds")
+    ax.set_ylabel("Mean Absolute Error (log units)")
+    ax.set_title("(B) Error Degradation Across Tanimoto Zones", fontweight="bold")
+    ax.grid(axis="y", alpha=0.25)
+
+    plt.tight_layout()
+    plt.savefig(os.path.join(FIG_DIR, "fig13_scaffold_split_analysis.png"), dpi=200, bbox_inches="tight")
+    plt.close(fig)
+
+    benchmark_rows.append(
+        {
+            "Target": "log k_OH (Bemis-Murcko Scaffold Split)",
+            "Dataset": "Compound_Level_2023 (Scaffold Split, 0% Ring Overlap)",
+            "Model": f"Hybrid Ensemble (XGB+DNN, w={best_w:.2f})",
+            "Train_R2": ms_tr["R2"],
+            "Train_RMSE": ms_tr["RMSE"],
+            "Train_MAE": ms_tr["MAE"],
+            "Val_R2": ms_vl["R2"],
+            "Val_RMSE": ms_vl["RMSE"],
+            "Val_MAE": ms_vl["MAE"],
+            "Test_R2": ms_te["R2"],
+            "Test_RMSE": ms_te["RMSE"],
+            "Test_MAE": ms_te["MAE"],
+            "Test_Within_0.5_Pct": ms_te["Within_0.5_Pct"],
+        }
+    )
+
     # ── BƯỚC 5: DỰ ĐOÁN NĂNG LƯỢNG HOẠT HÓA GIBBS ΔG‡ (kcal/mol) ─────────────
     print("\n[6] Huấn luyện mô hình dự đoán Năng lượng hoạt hóa Gibbs ΔG‡ (kcal/mol)...")
     y_dG_tr, y_dG_vl, y_dG_te = y_dG[idx_tr], y_dG[idx_vl], y_dG[idx_te]
@@ -771,6 +972,7 @@ def main():
             "Test_R2": m_dG_te["R2"],
             "Test_RMSE": m_dG_te["RMSE"],
             "Test_MAE": m_dG_te["MAE"],
+            "Test_Within_0.5_Pct": m_dG_te["Within_0.5_Pct"],
         }
     )
 
@@ -907,6 +1109,7 @@ def main():
             "Test_R2": mg_te["R2"],
             "Test_RMSE": mg_te["RMSE"],
             "Test_MAE": mg_te["MAE"],
+            "Test_Within_0.5_Pct": mg_te["Within_0.5_Pct"],
         }
     )
     benchmark_rows.append(
@@ -923,6 +1126,7 @@ def main():
             "Test_R2": mc_te["R2"],
             "Test_RMSE": mc_te["RMSE"],
             "Test_MAE": mc_te["MAE"],
+            "Test_Within_0.5_Pct": mc_te["Within_0.5_Pct"],
         }
     )
 
@@ -1117,6 +1321,13 @@ def main():
         p_dG_tr=p_dG_tr,
         p_dG_vl=p_dG_vl,
         p_dG_te=p_dG_te,
+        oof_preds=oof_preds,
+        y_all_logk=y_logk,
+        oof_std_res=float(np.std(y_logk - oof_preds, ddof=1)),
+        sc_tr=sc_tr,
+        sc_vl=sc_vl,
+        sc_te=sc_te,
+        ps_ens_te=ps_ens_te,
         best_w=best_w,
     )
 
@@ -1128,6 +1339,7 @@ def main():
                 "ensemble_xgb_weight": best_w,
                 "y_randomization_cRp2": round(cRp2, 4),
                 "full_2023_oof_metrics": oof_total,
+                "scaffold_split_test_metrics": ms_te,
             },
             f,
             indent=2,

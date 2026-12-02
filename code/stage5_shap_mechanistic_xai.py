@@ -17,6 +17,7 @@ Chức năng:
 import io
 import os
 import pickle
+import re
 import sys
 import warnings
 
@@ -123,12 +124,25 @@ def infer_chemical_mechanism(feat_name, sub_desc, delta_shap):
     fn_low = feat_name.lower()
     sub_low = sub_desc.lower()
 
-    if any(k in sub_low for k in ["halogen", "cl", "br", "f", "i)", "[n+](=o)[o-]"]):
+    is_sulfur = (
+        "sulfur" in sub_low
+        or "(s)" in sub_low
+        or bool(re.search(r"#16(?![0-9])", sub_low))
+        or bool(re.search(r"(^|[\s/\[\(])s($|[\s/\]\)])", sub_low))
+    )
+    is_halogen_nitro = (
+        "halogen" in sub_low
+        or "[n+](=o)[o-]" in sub_low
+        or "nitro" in sub_low
+        or bool(re.search(r"(^|[\s,/\[\(])(cl|br|f|i)($|[\s,/\]\)])", sub_low))
+    )
+
+    if is_sulfur:
+        mech = "Oxy hóa/chuyển electron nhanh tại nguyên tử Lưu huỳnh giàu điện tử (Sulfur Oxidation / SET)"
+    elif is_halogen_nitro:
         mech = "Nhóm hút điện tử mạnh (-I/-M: Halogen, -NO2) làm giảm mật độ electron, cản trở gốc ái điện tử HO• tấn công"
     elif any(k in sub_low for k in ["c=c", "alkene", "double bond"]):
         mech = "Cộng gốc ái điện tử trực tiếp vào liên kết đôi C=C giàu electron π (Radical Addition to Alkene)"
-    elif any(k in sub_low for k in ["sulfur", "#16", "s)"]):
-        mech = "Oxy hóa/chuyển electron nhanh tại nguyên tử Lưu huỳnh giàu điện tử (Sulfur Oxidation / SET)"
     elif any(k in sub_low for k in ["aromatic", "ring", "cyclic"]):
         if delta_shap > 0:
             mech = "Cộng gốc ái điện tử vào vòng thơm/hệ liên hợp π (Electrophilic Radical Addition to Aromatic Ring)"
@@ -564,10 +578,24 @@ def main():
     top100_union = np.argsort(imp_xgb_norm + imp_dnn_norm)[::-1][:100]
     rho_imp, p_imp = spearmanr(imp_xgb_norm[top100_union], imp_dnn_norm[top100_union])
 
-    # Tổng đóng góp SHAP của mỗi phân tử trên tập Test (độ lệch so với base value)
+    # Tính độ tương đồng cơ chế thực sự ở cấp độ vector đặc trưng cho từng phân tử (Cosine Similarity trên Top-100 features)
+    sx_top = shap_xgb_te[:, top100_union]
+    sd_top = shap_values_dnn_te[:, top100_union]
+    norms_x = np.linalg.norm(sx_top, axis=1)
+    norms_d = np.linalg.norm(sd_top, axis=1)
+    cos_sims = np.divide(
+        np.sum(sx_top * sd_top, axis=1),
+        norms_x * norms_d,
+        out=np.zeros(len(sx_top), dtype=np.float64),
+        where=(norms_x * norms_d) > 1e-12,
+    )
+    mean_cos = float(np.mean(cos_sims))
+    median_cos = float(np.median(cos_sims))
+
+    # Tổng đóng góp SHAP mỗi phân tử (chính là độ lệch dự đoán f(x) - E[f(x)] theo tiên đề Efficiency)
     mol_sum_xgb = shap_xgb_te.sum(axis=1)
     mol_sum_dnn = shap_values_dnn_te.sum(axis=1)
-    r_mol = float(np.corrcoef(mol_sum_xgb, mol_sum_dnn)[0, 1])
+    r_pred_shift = float(np.corrcoef(mol_sum_xgb, mol_sum_dnn)[0, 1])
 
     df_cmp_shap = pd.DataFrame(
         {
@@ -577,7 +605,17 @@ def main():
             "GradientSHAP_DNN_Share_Pct": np.round(imp_dnn_norm[top15_idx], 3),
         }
     )
-    df_cmp_shap.to_excel(os.path.join(TAB_DIR, "shap_xgb_vs_dnn_comparison.xlsx"), index=False)
+    df_cmp_summary = pd.DataFrame(
+        [
+            {"Metric": "Global Top-100 Feature Importance Spearman rho", "Value": round(float(rho_imp), 4), "Note": f"p = {p_imp:.2e}"},
+            {"Metric": "Per-Molecule SHAP Vector Cosine Similarity (Mean)", "Value": round(mean_cos, 4), "Note": "True feature-level attribution alignment on Top-100 features"},
+            {"Metric": "Per-Molecule SHAP Vector Cosine Similarity (Median)", "Value": round(median_cos, 4), "Note": "Robust median across Hold-Out Test set"},
+            {"Metric": "Prediction-Shift Pearson r (sum SHAP = f(x) - E[f])", "Value": round(r_pred_shift, 4), "Note": "Output prediction agreement between XGBoost and DNN"},
+        ]
+    )
+    with pd.ExcelWriter(os.path.join(TAB_DIR, "shap_xgb_vs_dnn_comparison.xlsx"), engine="openpyxl") as writer:
+        df_cmp_shap.to_excel(writer, sheet_name="Top15_Feature_Shares", index=False)
+        df_cmp_summary.to_excel(writer, sheet_name="Consistency_Metrics", index=False)
 
     fig, axes = plt.subplots(1, 2, figsize=(15.5, 6.5))
     fig.suptitle(
@@ -600,15 +638,12 @@ def main():
     ax.grid(axis="x", alpha=0.25)
 
     ax = axes[1]
-    ax.scatter(mol_sum_xgb, mol_sum_dnn, alpha=0.72, s=36, color="#2ca02c", edgecolors="black", linewidth=0.35)
-    lo_s = min(mol_sum_xgb.min(), mol_sum_dnn.min()) - 0.15
-    hi_s = max(mol_sum_xgb.max(), mol_sum_dnn.max()) + 0.15
-    ax.plot([lo_s, hi_s], [lo_s, hi_s], "r--", lw=1.5, label="Ideal Agreement (y = x)")
-    ax.set_xlim(lo_s, hi_s)
-    ax.set_ylim(lo_s, hi_s)
-    ax.set_xlabel("Total TreeSHAP Shift per Molecule (XGBoost, log units)")
-    ax.set_ylabel("Total GradientSHAP Shift per Molecule (DNN, log units)")
-    ax.set_title(f"(B) Per-Molecule Attribution Consistency (Pearson r = {r_mol:.3f})", fontweight="bold")
+    ax.hist(cos_sims, bins=24, color="#2ca02c", alpha=0.78, edgecolor="black", linewidth=0.5)
+    ax.axvline(mean_cos, color="#d62728", linestyle="--", lw=1.8, label=f"Mean Cosine Sim = {mean_cos:.3f}")
+    ax.axvline(median_cos, color="#1f77b4", linestyle="-.", lw=1.8, label=f"Median Cosine Sim = {median_cos:.3f}")
+    ax.set_xlabel("Per-Molecule Feature-Vector Cosine Similarity (TreeSHAP vs. GradientSHAP)")
+    ax.set_ylabel("Number of Test Compounds")
+    ax.set_title(f"(B) Per-Molecule Attribution Alignment (Pred-Shift r = {r_pred_shift:.3f})", fontweight="bold")
     ax.legend(loc="upper left", fontsize=9)
     ax.grid(alpha=0.25)
 
@@ -618,7 +653,8 @@ def main():
 
     print(
         f"  -> Đối chiếu TreeSHAP vs. GradientSHAP: Spearman ρ(top-100) = {rho_imp:.3f} (p={p_imp:.2e}) | "
-        f"Per-molecule Pearson r = {r_mol:.3f}"
+        f"Per-molecule Vector Cosine Sim: mean={mean_cos:.3f}, median={median_cos:.3f} | "
+        f"Prediction-Shift Pearson r = {r_pred_shift:.3f}"
     )
     print("✅ HOÀN TẤT GIAI ĐOẠN 5 (v2.0 - GLOBAL, WATERFALL, 2D MAPS & XGB-VS-DNN SHAP)!")
 

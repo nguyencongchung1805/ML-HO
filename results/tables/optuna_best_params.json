@@ -28,6 +28,13 @@
   "full_2023_oof_metrics": {
     "R2": 0.6309,
     "RMSE": 0.41,
-    "MAE": 0.2735
+    "MAE": 0.2735,
+    "Within_0.5_Pct": 84.58
+  },
+  "scaffold_split_test_metrics": {
+    "R2": 0.5387,
+    "RMSE": 0.5613,
+    "MAE": 0.3696,
+    "Within_0.5_Pct": 75.74
   }
 }

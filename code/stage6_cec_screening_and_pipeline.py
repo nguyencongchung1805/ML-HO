@@ -31,6 +31,7 @@ import pandas as pd
 import matplotlib.pyplot as plt
 from rdkit import Chem
 from rdkit.Chem import Descriptors
+from rdkit.Chem.inchi import MolToInchiKey
 from sklearn.decomposition import PCA
 from sklearn.metrics import r2_score, mean_squared_error, mean_absolute_error
 from sklearn.model_selection import train_test_split
@@ -107,29 +108,34 @@ def main():
     best_dnn_cfg["hidden_dims"] = tuple(best_dnn_cfg["hidden_dims"])
     best_w = float(opt_cfg["ensemble_xgb_weight"])
 
-    # Chuẩn hóa SMILES của 35 chất CECs
-    cec_names, cec_smiles, cec_cats, cec_exp, cec_mechs = [], [], [], [], []
+    # Chuẩn hóa SMILES và 14-char InChIKey (connectivity layer) của 35 chất CECs
+    cec_names, cec_smiles, cec_ik14s, cec_cats, cec_exp, cec_mechs = [], [], [], [], [], []
     for name, smi, cat, exp_val, mech in CEC_BENCHMARK_LIST:
         mol = Chem.MolFromSmiles(smi)
         can_smi = Chem.MolToSmiles(mol, canonical=True) if mol else smi
+        ik14 = MolToInchiKey(mol)[:14] if mol else ""
         cec_names.append(name)
         cec_smiles.append(can_smi)
+        cec_ik14s.append(ik14)
         cec_cats.append(cat)
         cec_exp.append(exp_val)
         cec_mechs.append(mech)
 
     cec_smiles_set = set(cec_smiles)
+    cec_ik14_set = {k for k in cec_ik14s if k}
 
-    # ── LOẠI BỎ 100% MỌI CHẤT TRÙNG VỚI 35 CECs RA KHỎI TẬP HUẤN LUYỆN ──────
-    mask_ext_train = ~df_comp["Canonical_SMILES"].isin(cec_smiles_set).values
+    # ── LOẠI BỎ 100% MỌI CHẤT TRÙNG SMILES HOẶC 14-CHAR INCHIKEY (STEREO/ION/SALT) ──
+    comp_ik14 = df_comp["InChIKey"].astype(str).str[:14]
+    mask_ext_train = (~df_comp["Canonical_SMILES"].isin(cec_smiles_set).values) & (~comp_ik14.isin(cec_ik14_set).values)
     n_excluded = int((~mask_ext_train).sum())
     idx_clean_pool = np.where(mask_ext_train)[0]
 
-    # Khẳng định tuyệt đối không rò rỉ dữ liệu (0% overlap)
+    # Khẳng định tuyệt đối không rò rỉ dữ liệu ở cả SMILES lẫn khung kết nối 14-char InChIKey (0% overlap)
     assert len(set(df_comp.iloc[idx_clean_pool]["Canonical_SMILES"]).intersection(cec_smiles_set)) == 0
+    assert len(set(comp_ik14.iloc[idx_clean_pool]).intersection(cec_ik14_set)) == 0
     print(
-        f"[1] Đã loại bỏ {n_excluded} chất trùng với danh mục CECs ra khỏi tập huấn luyện. "
-        f"Huấn luyện mô hình External Validation trên {len(idx_clean_pool):,} hợp chất độc lập (0/35 CECs in Train)."
+        f"[1] Đã loại bỏ {n_excluded} chất trùng SMILES hoặc 14-char InChIKey (stereo/ion/muối) với 35 CECs ra khỏi tập Train. "
+        f"Huấn luyện External Validation trên {len(idx_clean_pool):,} hợp chất độc lập (0/35 CECs in Train)."
     )
 
     BIN_DIM = 4050 + 1024 + 167
@@ -213,6 +219,7 @@ def main():
     ext_r2 = float(r2_score(y_exp_arr, pred_ens))
     ext_rmse = float(np.sqrt(mean_squared_error(y_exp_arr, pred_ens)))
     ext_mae = float(mean_absolute_error(y_exp_arr, pred_ens))
+    ext_w05 = float(np.mean(np.abs(y_exp_arr - pred_ens) <= 0.5) * 100.0)
 
     rows = []
     for i in range(len(cec_names)):
@@ -253,11 +260,12 @@ def main():
     df_cec.to_excel(os.path.join(TAB_DIR, "cec_screening_predictions.xlsx"), index=False)
 
     in_ad_pct = (df_cec["Applicability_Domain_Status"] == "Inside AD (High Reliability)").mean() * 100
-    print(f"[2] Kết quả Kiểm định Ngoại suy Độc lập (Zero-Leakage External Validation, 35 unseen CECs):")
-    print(f"    - External R²   = {ext_r2:.4f}")
-    print(f"    - External RMSE = {ext_rmse:.4f} log units")
-    print(f"    - External MAE  = {ext_mae:.4f} log units")
-    print(f"    - Inside AD     = {in_ad_pct:.1f}% (h* = {h_star:.4f})")
+    print(f"[2] Kết quả Kiểm định Ngoại suy Độc lập (Zero-Leakage 14-char InChIKey, 35 unseen CECs):")
+    print(f"    - External R²          = {ext_r2:.4f}")
+    print(f"    - External RMSE        = {ext_rmse:.4f} log units")
+    print(f"    - External MAE         = {ext_mae:.4f} log units")
+    print(f"    - Within ±0.5 log (%)  = {ext_w05:.2f}%")
+    print(f"    - Inside AD            = {in_ad_pct:.1f}% (h* = {h_star:.4f})")
 
     # ── Vẽ Fig 9: Kết quả sàng lọc động học & Thời gian bán hủy AOPs ──────────
     print("[3] Đang vẽ Fig 9: Sàng lọc động học & Thời gian bán hủy 35 chất CECs (fig9_cec_screening_halflife.png)...")

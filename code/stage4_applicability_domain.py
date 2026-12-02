@@ -122,11 +122,17 @@ def main():
     h_vl = compute_leverage(X_ad_tr, X_ad_vl)
     h_te = compute_leverage(X_ad_tr, X_ad_te)
 
-    # Phần dư chuẩn hóa (Standardized Residuals)
+    # Phần dư chuẩn hóa (Standardized Residuals) theo chuẩn OECD/Gramatica:
+    # Sử dụng độ lệch chuẩn sai số Out-of-Fold 5-Fold CV (tránh dùng std trên Train bị overfit làm sai lệch ngưỡng ±3σ)
     res_tr = y_tr - p_tr
     res_vl = y_vl - p_vl
     res_te = y_te - p_te
-    sigma_res = float(np.std(res_tr, ddof=1))
+    if "oof_std_res" in pred_npz:
+        sigma_res = float(pred_npz["oof_std_res"])
+        sigma_source = "5-Fold OOF CV"
+    else:
+        sigma_res = float(np.std(res_vl, ddof=1))
+        sigma_source = "Validation Residuals"
 
     sr_tr = res_tr / sigma_res
     sr_vl = res_vl / sigma_res
@@ -140,7 +146,7 @@ def main():
     struct_in_vl = h_vl <= h_star
     struct_in_te = h_te <= h_star
 
-    print(f"[1] Ngưỡng đòn bẩy cảnh báo h* = 3(p+1)/n = {h_star:.4f} (p={p_dim}, n_train={n_train})")
+    print(f"[1] Ngưỡng đòn bẩy cảnh báo h* = 3(p+1)/n = {h_star:.4f} (p={p_dim}, n_train={n_train}) | σ_res ({sigma_source}) = {sigma_res:.4f}")
     print(
         f"    - Độ bao phủ cấu trúc (h <= h*): Train = {struct_in_tr.mean()*100:.2f}% | "
         f"Val = {struct_in_vl.mean()*100:.2f}% | Test = {struct_in_te.mean()*100:.2f}%"
@@ -222,7 +228,7 @@ def main():
         pad=12,
     )
     ax.set_xlabel("Leverage (h_i)", fontsize=11)
-    ax.set_ylabel("Standardized Residuals (σ units)", fontsize=11)
+    ax.set_ylabel(f"Standardized Residuals (σ = {sigma_res:.3f} from {sigma_source})", fontsize=11)
     ax.legend(loc="lower right", fontsize=9.5, framealpha=0.92)
     ax.grid(alpha=0.25)
 
@@ -333,8 +339,40 @@ def main():
             },
         ]
     )
-    ad_summary.to_excel(os.path.join(TAB_DIR, "applicability_domain_summary.xlsx"), index=False)
-    print("✅ HOÀN TẤT GIAI ĐOẠN 4 (APPLICABILITY DOMAIN - WILLIAMS PLOT & TANIMOTO)!")
+    # Thống kê định lượng độ chính xác Trong AD vs. Ngoài AD trên Val + Test (và riêng Test)
+    def _zone_metrics(name, y_t, y_p, mask_in):
+        rows_z = []
+        for lbl, m in [("Inside Structural AD (h <= h*)", mask_in), ("Outside Structural AD (h > h*)", ~mask_in)]:
+            cnt = int(m.sum())
+            if cnt == 0:
+                rows_z.append({"Eval_Set": name, "AD_Zone": lbl, "Count": 0, "RMSE": np.nan, "MAE": np.nan, "Within_0.5_Pct": np.nan})
+            else:
+                err = y_t[m] - y_p[m]
+                rows_z.append(
+                    {
+                        "Eval_Set": name,
+                        "AD_Zone": lbl,
+                        "Count": cnt,
+                        "RMSE": round(float(np.sqrt(np.mean(err ** 2))), 4),
+                        "MAE": round(float(np.mean(np.abs(err))), 4),
+                        "Within_0.5_Pct": round(float(np.mean(np.abs(err) <= 0.5) * 100.0), 2),
+                    }
+                )
+        return rows_z
+
+    df_in_out_ad = pd.DataFrame(
+        _zone_metrics("Hold-Out Test Set", y_te, p_te, struct_in_te)
+        + _zone_metrics("Validation + Test Combined", np.concatenate([y_vl, y_te]), np.concatenate([p_vl, p_te]), np.concatenate([struct_in_vl, struct_in_te]))
+    )
+
+    with pd.ExcelWriter(os.path.join(TAB_DIR, "applicability_domain_summary.xlsx"), engine="openpyxl") as writer:
+        ad_summary.to_excel(writer, sheet_name="AD_Coverage_Summary", index=False)
+        df_in_out_ad.to_excel(writer, sheet_name="Inside_vs_Outside_AD", index=False)
+
+    print("    - So sánh độ chính xác Inside vs. Outside Structural AD (h <= h*):")
+    for _, rz in df_in_out_ad.iterrows():
+        print(f"      * {rz['Eval_Set']} | {rz['AD_Zone']}: n={int(rz['Count'])}, RMSE={rz['RMSE']}, MAE={rz['MAE']}, ±0.5 log%={rz['Within_0.5_Pct']}")
+    print("✅ HOÀN TẤT GIAI ĐOẠN 4 (APPLICABILITY DOMAIN - WILLIAMS PLOT OOF & TANIMOTO)!")
 
 
 if __name__ == "__main__":
